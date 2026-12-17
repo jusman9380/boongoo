@@ -13,7 +13,11 @@ const isWin = process.platform === 'win32'
 export function findCli(cmd: string): Promise<string | null> {
   return new Promise((resolve) => {
     execFile(isWin ? 'where' : 'which', [cmd], (err, stdout) => {
-      resolve(err ? null : stdout.split(/\r?\n/)[0].trim() || null)
+      if (err) return resolve(null)
+      const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+      // On Windows `where` also lists extensionless shell scripts that cmd cannot run.
+      const pick = isWin ? lines.find((l) => /\.(cmd|exe|bat)$/i.test(l)) : lines[0]
+      resolve(pick ?? null)
     })
   })
 }
@@ -30,7 +34,7 @@ interface SpawnOpts {
 function runProcess(o: SpawnOpts): Promise<{ code: number; stderr: string }> {
   return new Promise((resolve, reject) => {
     // Prompt goes through stdin so no user text is ever placed on a shell command line.
-    const child = spawn(o.cmd, o.args, { cwd: o.cwd, shell: isWin, windowsHide: true })
+    const child = spawn(isWin && o.cmd.includes(' ') ? `"${o.cmd}"` : o.cmd, o.args, { cwd: o.cwd, shell: isWin, windowsHide: true })
     let buf = ''
     let stderr = ''
     const onAbort = (): void => {
