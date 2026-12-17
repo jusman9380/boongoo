@@ -1,0 +1,19 @@
+appId: com.boongoo.aiofficetycoon
+productName: AI Office Tycoon
+directories:
+  buildResources: build
+files:
+  - out/**/*
+  - package.json
+asarUnpack: []
+win:
+  target: nsis
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+mac:
+  target: dmg
+linux:
+  target: AppImage
+publish:
+  provider: github
