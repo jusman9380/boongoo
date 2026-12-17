@@ -85,6 +85,8 @@ interface RunOpts {
   activity: ActivityKind
   targetEmployeeId?: string | null
   withTools?: boolean
+  /** Fixed speech-bubble text instead of the streamed output (e.g. while writing JSON). */
+  bubble?: string
 }
 
 /** Run one employee on one prompt, with animation state, streaming, cost tracking and the cost limit. */
@@ -104,7 +106,7 @@ async function runEmployeeNow(employeeId: string, o: RunOpts): Promise<string> {
   const provider = providers[e.provider]
   const isCli = PROVIDERS.find((x) => x.id === e.provider)?.kind === 'cli'
 
-  setEmp(employeeId, { activity: o.activity, targetEmployeeId: o.targetEmployeeId ?? null, bubble: '…' })
+  setEmp(employeeId, { activity: o.activity, targetEmployeeId: o.targetEmployeeId ?? null, bubble: o.bubble ?? '…' })
 
   let tools: ToolDef[] = []
   if (o.withTools && !isCli) {
@@ -127,8 +129,10 @@ async function runEmployeeNow(employeeId: string, o: RunOpts): Promise<string> {
       webSearch: Boolean(o.withTools) && hasFurniture('globe'),
       signal: ctrl.signal,
       onText(delta) {
-        bubble = (bubble + delta).slice(-80)
-        setEmp(employeeId, { bubble: bubble.replace(/\s+/g, ' ').trim() })
+        if (!o.bubble) {
+          bubble = (bubble + delta).slice(-80)
+          setEmp(employeeId, { bubble: bubble.replace(/\s+/g, ' ').trim() })
+        }
         streamSink({ employeeId, projectId: p.id, delta })
       }
     })
@@ -274,7 +278,7 @@ ${roster()}
 {"tasks":[{"title":"...","description":"무엇을 어떤 파일로 만들지 구체적으로","assigneeId":"직원 id","reviewerId":"직원 id 또는 null"}]}`
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    const text = await runEmployee(p.pmId, { projectId: p.id, prompt, activity: 'working' })
+    const text = await runEmployee(p.pmId, { projectId: p.id, prompt, activity: 'working', bubble: '📝 업무 계획 짜는 중…' })
     const parsed = PlanSchema.safeParse(extractJson(text))
     if (!parsed.success) continue
     const ids = new Set(store().state.employees.map((e) => e.id))
@@ -334,6 +338,7 @@ ${task.description}
       activity: 'reviewing',
       targetEmployeeId: task.assigneeId,
       withTools: true,
+      bubble: '🔍 꼼꼼히 보는 중…',
       prompt: `동료 ${assignee.name}의 작업을 검수해라. 필요하면 read_file로 파일을 직접 열어 봐라.
 
 프로젝트 요청: ${p.brief}
@@ -364,9 +369,11 @@ ${shorten(output, 6000)}
   }
 
   // Walk over to the PM to hand the work in.
-  setEmp(task.assigneeId, { activity: 'reporting', targetEmployeeId: p.pmId, bubble: '완료했습니다!' })
-  await new Promise((r) => setTimeout(r, 2500))
-  setEmp(task.assigneeId, { activity: 'idle', targetEmployeeId: null, bubble: '' })
+  if (task.assigneeId !== p.pmId) {
+    setEmp(task.assigneeId, { activity: 'reporting', targetEmployeeId: p.pmId, bubble: '완료했습니다!' })
+    await new Promise((r) => setTimeout(r, 4000))
+    setEmp(task.assigneeId, { activity: 'idle', targetEmployeeId: null, bubble: '' })
+  }
   store().update((s) => {
     const e = s.employees.find((x) => x.id === task.assigneeId)
     if (e) e.tasksDone += 1

@@ -1,179 +1,230 @@
 import type React from 'react'
 import { useEffect, useRef } from 'react'
 import 'pixi.js/unsafe-eval'
-import { Application, Container, Graphics, Text, type FederatedPointerEvent } from 'pixi.js'
+import { Application, Container, Graphics, Sprite, Text, type FederatedPointerEvent, type Texture } from 'pixi.js'
 import type { Employee, Furniture, FurnitureKind, GameState } from '@shared/types'
-import { OFFICE_W, OFFICE_H, FURNITURE } from '@shared/types'
+import { FURNITURE, OFFICE_W, OFFICE_H } from '@shared/types'
 import { useUi, act } from '../store'
+import { ART_SCALE, WORLD_W, WORLD_H, diamond, inside, toScreen, toTile } from './iso'
+import { ANCHOR, framesFor, loadArt, type Art, type CharAnim } from './art'
+import { CHAR_HEIGHT, ICON, drawChibi, drawFloor, drawWalls, furniturePlaceholder, type Facing, type Pose } from './placeholders'
 
-export const TILE = 44
-const W = OFFICE_W * TILE
-const H = OFFICE_H * TILE
-
-const ICON: Record<FurnitureKind, string> = {
-  desk: '🖥️',
-  cabinet: '🗄️',
-  phone: '☎️',
-  globe: '🌐',
-  plant: '🪴',
-  coffee: '☕',
-  whiteboard: '📋',
-  sofa: '🛋️'
+export { ICON as FURNITURE_ICON }
+export function furnitureLabel(kind: FurnitureKind): string {
+  return FURNITURE.find((f) => f.kind === kind)?.label ?? kind
 }
 
-function drawFloor(g: Graphics): void {
-  for (let y = 0; y < OFFICE_H; y++) {
-    for (let x = 0; x < OFFICE_W; x++) {
-      const wall = y === 0
-      const color = wall ? 0x3a3f52 : (x + y) % 2 === 0 ? 0xe9dcc4 : 0xe2d3b8
-      g.rect(x * TILE, y * TILE, TILE, TILE).fill(color)
-    }
-  }
-  // windows on the wall
-  for (let x = 2; x < OFFICE_W; x += 5) {
-    g.roundRect(x * TILE + 4, 8, TILE * 2 - 8, TILE - 16, 4).fill(0x9fd3f0)
-  }
+const SPEED = 0.045 // tiles per frame at 60 fps
+
+interface Seat {
+  x: number
+  y: number
+  facing: Facing
+  flip: boolean
 }
 
-function furnitureView(f: Furniture, selected: boolean): Container {
-  const c = new Container()
-  const g = new Graphics()
-  const pad = 3
-  const base: Record<FurnitureKind, number> = {
-    desk: 0x9a6b43,
-    cabinet: 0x7d8699,
-    phone: 0xc9b37e,
-    globe: 0x5c8fd6,
-    plant: 0x7fb069,
-    coffee: 0x6b4f3a,
-    whiteboard: 0xf4f4f4,
-    sofa: 0xb25d5d
-  }
-  g.roundRect(pad, pad + 4, TILE - pad * 2, TILE - pad * 2 - 4, 6).fill({ color: 0x000000, alpha: 0.2 })
-  g.roundRect(pad, pad, TILE - pad * 2, TILE - pad * 2 - 4, 6).fill(base[f.kind])
-  if (selected) g.roundRect(1, 1, TILE - 2, TILE - 2, 7).stroke({ color: 0xffd34d, width: 3 })
-  c.addChild(g)
-  const icon = new Text({ text: ICON[f.kind], style: { fontSize: 20 } })
-  icon.anchor.set(0.5)
-  icon.position.set(TILE / 2, TILE / 2 - 2)
-  c.addChild(icon)
-  c.position.set(f.x * TILE, f.y * TILE)
-  return c
+/** Where an employee sits at a desk: behind it, facing the camera, if there is room. */
+function seatOf(desk: Furniture, furniture: Furniture[]): Seat {
+  const blocked = (x: number, y: number): boolean => furniture.some((f) => f.x === x && f.y === y)
+  if (desk.y >= 1 && !blocked(desk.x, desk.y - 1)) return { x: desk.x + 0.5, y: desk.y - 0.3, facing: 'front', flip: true }
+  return { x: desk.x + 0.5, y: desk.y + 1.3, facing: 'back', flip: false }
 }
 
-interface EmpSprite {
-  root: Container
-  body: Graphics
+function depth(x: number, y: number): number {
+  return (x + y) * 10
+}
+
+function furnitureView(f: Furniture, art: Art): Container {
+  const tex = art.furniture.get(f.kind)
+  let view: Container
+  if (tex) {
+    const s = new Sprite(tex)
+    s.anchor.set(ANCHOR.furniture[0] / tex.width, ANCHOR.furniture[1] / tex.height)
+    s.scale.set(ART_SCALE)
+    view = new Container()
+    view.addChild(s)
+  } else {
+    view = furniturePlaceholder(f.kind)
+  }
+  const p = toScreen(f.x + 0.5, f.y + 0.5)
+  view.position.set(p.x, p.y)
+  view.zIndex = depth(f.x + 0.5, f.y + 0.5) + 1
+  return view
+}
+
+interface EmpView {
+  body: Container
+  sprite: Sprite
+  chibi: Graphics
+  label: Container
   name: Text
   bubble: Text
   bubbleBg: Graphics
+  status: Graphics
+  emote: Sprite
   pos: { x: number; y: number }
+  facing: Facing
+  flip: boolean
   wander: { x: number; y: number } | null
   wanderUntil: number
 }
 
-function makeEmployee(e: Employee): EmpSprite {
-  const root = new Container()
-  const body = new Graphics()
-  root.addChild(body)
-  const name = new Text({ text: e.name, style: { fontSize: 11, fill: 0x1d1f27, fontWeight: '700' } })
-  name.anchor.set(0.5, 0)
-  name.position.set(0, 14)
-  root.addChild(name)
-  const bubbleBg = new Graphics()
-  const bubble = new Text({ text: '', style: { fontSize: 11, fill: 0x222222, wordWrap: true, wordWrapWidth: 150, breakWords: true } })
-  bubble.anchor.set(0.5, 1)
-  bubble.position.set(0, -26)
-  root.addChild(bubbleBg, bubble)
-  root.eventMode = 'static'
-  root.cursor = 'pointer'
-  root.on('pointerdown', (ev: FederatedPointerEvent) => {
+function makeEmployee(e: Employee, start: { x: number; y: number }): EmpView {
+  const body = new Container()
+  const sprite = new Sprite()
+  sprite.anchor.set(ANCHOR.character[0] / 192, ANCHOR.character[1] / 192)
+  sprite.scale.set(ART_SCALE)
+  const chibi = new Graphics()
+  body.addChild(chibi, sprite)
+  body.eventMode = 'static'
+  body.cursor = 'pointer'
+  body.on('pointerdown', (ev: FederatedPointerEvent) => {
     ev.stopPropagation()
     useUi.getState().set({ selectedEmployeeId: e.id, selectedFurnitureId: null, tab: 'staff' })
   })
-  return { root, body, name, bubble, bubbleBg, pos: { x: W / 2, y: H - TILE }, wander: null, wanderUntil: 0 }
+
+  const label = new Container()
+  const name = new Text({ resolution: 3, text: e.name, style: { fontSize: 11, fill: 0xffffff, fontWeight: '700', stroke: { color: 0x1d1f27, width: 3 } } })
+  name.anchor.set(0.5, 0)
+  name.position.set(0, 4)
+  const status = new Graphics()
+  const emote = new Sprite()
+  emote.anchor.set(0.5)
+  emote.scale.set(ART_SCALE)
+  const bubbleBg = new Graphics()
+  const bubble = new Text({ resolution: 3, text: '', style: { fontSize: 11, fill: 0x222222, wordWrap: true, wordWrapWidth: 150, breakWords: true } })
+  bubble.anchor.set(0.5, 1)
+  label.addChild(name, status, emote, bubbleBg, bubble)
+  return { body, sprite, chibi, label, name, bubble, bubbleBg, status, emote, pos: { ...start }, facing: 'front', flip: false, wander: null, wanderUntil: 0 }
 }
 
-function drawBody(s: EmpSprite, e: Employee, t: number, selected: boolean): void {
-  const g = s.body
-  g.clear()
-  const bob = e.activity === 'working' || e.activity === 'reviewing' ? Math.sin(t / 120) * 1.5 : 0
-  g.ellipse(0, 12, 12, 4).fill({ color: 0x000000, alpha: 0.15 })
-  g.roundRect(-10, -4 + bob, 20, 16, 6).fill(e.color)
-  g.circle(0, -10 + bob, 9).fill(0xf5d0a9)
-  g.circle(-3, -11 + bob, 1.4).fill(0x222222)
-  g.circle(3, -11 + bob, 1.4).fill(0x222222)
-  if (selected) g.circle(0, 0, 20).stroke({ color: 0xffd34d, width: 2 })
-  const statusColor: Record<string, number> = { idle: 0x9aa0a6, working: 0x34c759, meeting: 0x5ac8fa, reviewing: 0xaf52de, reporting: 0xff9500 }
-  g.circle(10, -18 + bob, 4).fill(statusColor[e.activity] ?? 0x9aa0a6)
-}
-
-function homeOf(e: Employee, state: GameState, s: EmpSprite, now: number): { x: number; y: number } {
-  const deskOf = (emp: Employee): Furniture | undefined => state.furniture.find((f) => f.id === emp.deskId)
+/** Where the employee wants to be right now, and whether they sit there. */
+function targetOf(e: Employee, state: GameState, v: EmpView, now: number): { x: number; y: number; seat?: Seat } {
+  const desk = state.furniture.find((f) => f.id === e.deskId && f.kind === 'desk')
   if (e.targetEmployeeId) {
     const other = state.employees.find((x) => x.id === e.targetEmployeeId)
-    const d = other && deskOf(other)
-    if (d) return { x: d.x * TILE + TILE * 1.3, y: d.y * TILE + TILE * 1.4 }
+    const d = other && state.furniture.find((f) => f.id === other.deskId)
+    if (d) {
+      const s = seatOf(d, state.furniture)
+      return { x: Math.min(OFFICE_W - 0.5, s.x + 1), y: s.y }
+    }
   }
-  const desk = deskOf(e)
-  if (e.activity !== 'idle' || !desk) {
-    s.wander = null
-    if (desk) return { x: desk.x * TILE + TILE / 2, y: desk.y * TILE + TILE * 1.3 }
-    return { x: TILE * 1.5 + (state.employees.indexOf(e) % 8) * TILE, y: H - TILE * 0.8 }
+  if (!desk) {
+    const i = state.employees.indexOf(e)
+    return { x: OFFICE_W - 1.5 - (i % 10), y: OFFICE_H - 0.6 }
   }
-  // Idle employees sometimes stroll to a coffee machine or sofa.
-  if (now > s.wanderUntil) {
+  const seat = seatOf(desk, state.furniture)
+  if (e.activity !== 'idle') {
+    v.wander = null
+    return { ...seat, seat }
+  }
+  // Idle employees sometimes stroll over to the coffee machine or the sofa.
+  if (now > v.wanderUntil) {
     const spots = state.furniture.filter((f) => f.kind === 'coffee' || f.kind === 'sofa')
-    if (!s.wander && spots.length && Math.random() < 0.35) {
+    if (!v.wander && spots.length && Math.random() < 0.35) {
       const f = spots[Math.floor(Math.random() * spots.length)]
-      s.wander = { x: f.x * TILE + TILE / 2 + (Math.random() * 30 - 15), y: f.y * TILE + TILE * 1.3 }
-    } else s.wander = null
-    s.wanderUntil = now + 8000 + Math.random() * 12000
+      v.wander = { x: f.x + 0.5 + (Math.random() * 0.4 - 0.2), y: Math.min(OFFICE_H - 0.5, f.y + 1.4) }
+    } else v.wander = null
+    v.wanderUntil = now + 8000 + Math.random() * 12000
   }
-  return s.wander ?? { x: desk.x * TILE + TILE / 2, y: desk.y * TILE + TILE * 1.3 }
+  return v.wander ?? { ...seat, seat }
 }
+
+const STATUS_COLOR: Record<string, number> = { idle: 0x9aa0a6, working: 0x34c759, meeting: 0x5ac8fa, reviewing: 0xaf52de, reporting: 0xff9500 }
 
 export default function Office(): React.JSX.Element {
   const hostRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
+    const host = hostRef.current!
     const app = new Application()
     let destroyed = false
-    const sprites = new Map<string, EmpSprite>()
-    let lastFurniture: Furniture[] | null = null
-    let lastSelectedFurniture: string | null = null
-    const furnitureLayer = new Container()
-    const ghost = new Graphics()
-    const people = new Container()
-    let drag: { id: string; moved: boolean } | null = null
+    let ready = false
 
-    void app.init({ width: W, height: H, background: 0x1d1f27, antialias: true, resolution: window.devicePixelRatio || 1, autoDensity: true }).then(() => {
+    void (async () => {
+      await app.init({ resizeTo: host, background: 0x1d1f27, antialias: true, resolution: window.devicePixelRatio || 1, autoDensity: true })
       if (destroyed) {
         app.destroy(true)
         return
       }
-      hostRef.current?.appendChild(app.canvas)
-      const floor = new Graphics()
-      drawFloor(floor)
-      app.stage.addChild(floor, furnitureLayer, ghost, people)
-      people.sortableChildren = true
+      ready = true
+      host.appendChild(app.canvas)
+      const art = await loadArt()
+
+      const world = new Container()
+      const floor = new Container()
+      const marks = new Graphics()
+      const objects = new Container()
+      objects.sortableChildren = true
+      const overlay = new Container()
+      world.addChild(floor, marks, objects, overlay)
+      app.stage.addChild(world)
+
+      // Floor and walls: Codex art if present, otherwise procedural.
+      const walls = new Graphics()
+      drawWalls(walls)
+      if (art.wallLeft || art.wallRight) {
+        walls.clear()
+        for (let x = 0; x < OFFICE_W && art.wallRight; x++) {
+          const s = new Sprite(art.wallRight)
+          s.anchor.set(ANCHOR.wall[0] / art.wallRight.width, ANCHOR.wall[1] / art.wallRight.height)
+          s.scale.set(ART_SCALE)
+          const p = toScreen(x, 0)
+          s.position.set(p.x, p.y)
+          floor.addChild(s)
+        }
+        for (let y = 0; y < OFFICE_H && art.wallLeft; y++) {
+          const s = new Sprite(art.wallLeft)
+          s.anchor.set((art.wallLeft.width - ANCHOR.wall[0]) / art.wallLeft.width, ANCHOR.wall[1] / art.wallLeft.height)
+          s.scale.set(ART_SCALE)
+          const p = toScreen(0, y)
+          s.position.set(p.x, p.y)
+          floor.addChild(s)
+        }
+      }
+      if (art.floor) {
+        for (let y = 0; y < OFFICE_H; y++) {
+          for (let x = 0; x < OFFICE_W; x++) {
+            const s = new Sprite(art.floor)
+            s.anchor.set(ANCHOR.floor[0] / art.floor.width, ANCHOR.floor[1] / art.floor.height)
+            s.scale.set(ART_SCALE)
+            const p = toScreen(x + 0.5, y + 0.5)
+            s.position.set(p.x, p.y)
+            floor.addChild(s)
+          }
+        }
+      } else {
+        const g = new Graphics()
+        drawFloor(g)
+        floor.addChild(g)
+      }
+      floor.addChildAt(walls, 0)
+
+      // Fit the office into the available space.
+      const fit = (): void => {
+        const s = Math.min(app.screen.width / WORLD_W, app.screen.height / WORLD_H)
+        world.scale.set(s)
+        world.position.set((app.screen.width - WORLD_W * s) / 2, (app.screen.height - WORLD_H * s) / 2)
+      }
+      fit()
+      app.renderer.on('resize', fit)
+
       app.stage.eventMode = 'static'
       app.stage.hitArea = app.screen
+      const tileAt = (ev: FederatedPointerEvent): { x: number; y: number } => {
+        const p = ev.getLocalPosition(world)
+        return toTile(p.x, p.y)
+      }
 
-      const tileAt = (ev: FederatedPointerEvent): { x: number; y: number } => ({
-        x: Math.floor(ev.global.x / TILE),
-        y: Math.floor(ev.global.y / TILE)
-      })
+      let hover: { x: number; y: number } | null = null
+      let drag: { id: string; moved: boolean } | null = null
 
       app.stage.on('pointermove', (ev: FederatedPointerEvent) => {
-        const ui = useUi.getState()
-        const { x, y } = tileAt(ev)
-        ghost.clear()
-        if (ui.tool.mode === 'place' || drag) {
-          const ok = y >= 1 && !ui.game?.furniture.some((f) => f.x === x && f.y === y && f.id !== drag?.id)
-          ghost.rect(x * TILE, y * TILE, TILE, TILE).fill({ color: ok ? 0x34c759 : 0xff3b30, alpha: 0.35 })
-          if (drag) drag.moved = true
-        }
+        hover = tileAt(ev)
+        if (drag) drag.moved = true
+      })
+      app.stage.on('pointerleave', () => {
+        hover = null
       })
 
       app.stage.on('pointerdown', (ev: FederatedPointerEvent) => {
@@ -181,13 +232,14 @@ export default function Office(): React.JSX.Element {
         const game = ui.game
         if (!game) return
         const { x, y } = tileAt(ev)
+        if (!inside(x, y)) return
         if (ui.tool.mode === 'place') {
-          void act(() => window.api.buyFurniture((ui.tool as { kind: FurnitureKind }).kind, x, y))
+          const kind = ui.tool.kind
+          void act(() => window.api.buyFurniture(kind, x, y))
           return
         }
         const f = game.furniture.find((ff) => ff.x === x && ff.y === y)
         if (f) {
-          // Selected employee + click on a desk = seat them there.
           if (f.kind === 'desk' && ui.selectedEmployeeId) {
             void act(() => window.api.assignDesk(ui.selectedEmployeeId!, f.id))
             ui.notify('자리를 배정했습니다.')
@@ -200,18 +252,20 @@ export default function Office(): React.JSX.Element {
           ui.set({ selectedFurnitureId: null, selectedEmployeeId: null })
         }
       })
-
       const endDrag = (ev: FederatedPointerEvent): void => {
         if (drag?.moved) {
           const { x, y } = tileAt(ev)
           const id = drag.id
-          void act(() => window.api.moveFurniture(id, x, y))
+          const f = useUi.getState().game?.furniture.find((ff) => ff.id === id)
+          if (f && (f.x !== x || f.y !== y)) void act(() => window.api.moveFurniture(id, x, y))
         }
         drag = null
-        ghost.clear()
       }
       app.stage.on('pointerup', endDrag)
       app.stage.on('pointerupoutside', endDrag)
+
+      const furnitureViews = new Map<string, { view: Container; ref: Furniture }>()
+      const people = new Map<string, EmpView>()
 
       app.ticker.add((ticker) => {
         const ui = useUi.getState()
@@ -219,74 +273,146 @@ export default function Office(): React.JSX.Element {
         if (!game) return
         const now = performance.now()
 
-        if (game.furniture !== lastFurniture || ui.selectedFurnitureId !== lastSelectedFurniture) {
-          lastFurniture = game.furniture
-          lastSelectedFurniture = ui.selectedFurnitureId
-          furnitureLayer.removeChildren().forEach((c) => c.destroy({ children: true }))
-          for (const f of game.furniture) furnitureLayer.addChild(furnitureView(f, f.id === ui.selectedFurnitureId))
+        // Furniture: rebuild views whose data changed.
+        const alive = new Set<string>()
+        for (const f of game.furniture) {
+          alive.add(f.id)
+          const cur = furnitureViews.get(f.id)
+          if (cur && cur.ref.x === f.x && cur.ref.y === f.y && cur.ref.kind === f.kind) continue
+          cur?.view.destroy({ children: true })
+          const view = furnitureView(f, art)
+          objects.addChild(view)
+          furnitureViews.set(f.id, { view, ref: { ...f } })
+        }
+        for (const [id, v] of furnitureViews) {
+          if (!alive.has(id)) {
+            v.view.destroy({ children: true })
+            furnitureViews.delete(id)
+          }
         }
 
-        const alive = new Set(game.employees.map((e) => e.id))
-        for (const [id, s] of sprites) {
-          if (!alive.has(id)) {
-            s.root.destroy({ children: true })
-            sprites.delete(id)
+        // Tile highlights: selection, placement ghost, drag target.
+        marks.clear()
+        const sel = game.furniture.find((f) => f.id === ui.selectedFurnitureId)
+        if (sel) marks.poly(diamond(sel.x, sel.y)).stroke({ color: 0xffd34d, width: 3 })
+        if (hover && inside(hover.x, hover.y) && (ui.tool.mode === 'place' || drag?.moved)) {
+          const taken = game.furniture.some((f) => f.x === hover!.x && f.y === hover!.y && f.id !== drag?.id)
+          marks.poly(diamond(hover.x, hover.y)).fill({ color: taken ? 0xff3b30 : 0x34c759, alpha: 0.4 })
+        }
+
+        // Employees
+        const aliveEmp = new Set(game.employees.map((e) => e.id))
+        for (const [id, v] of people) {
+          if (!aliveEmp.has(id)) {
+            v.body.destroy({ children: true })
+            v.label.destroy({ children: true })
+            people.delete(id)
           }
         }
         for (const e of game.employees) {
-          let s = sprites.get(e.id)
-          if (!s) {
-            s = makeEmployee(e)
-            sprites.set(e.id, s)
-            people.addChild(s.root)
+          let v = people.get(e.id)
+          if (!v) {
+            v = makeEmployee(e, { x: OFFICE_W - 1.5, y: OFFICE_H - 0.5 })
+            people.set(e.id, v)
+            objects.addChild(v.body)
+            overlay.addChild(v.label)
           }
-          const target = homeOf(e, game, s, now)
-          const dx = target.x - s.pos.x
-          const dy = target.y - s.pos.y
-          const dist = Math.hypot(dx, dy)
-          const speed = 2.2 * ticker.deltaTime
-          if (dist > speed) {
-            s.pos.x += (dx / dist) * speed
-            s.pos.y += (dy / dist) * speed
+          const target = targetOf(e, game, v, now)
+
+          // Walk along the grid axes: x first, then y.
+          const step = SPEED * ticker.deltaTime
+          const dx = target.x - v.pos.x
+          const dy = target.y - v.pos.y
+          let moving = false
+          if (Math.abs(dx) > 0.01) {
+            v.pos.x += Math.sign(dx) * Math.min(step, Math.abs(dx))
+            v.facing = dx > 0 ? 'front' : 'back'
+            v.flip = dx < 0
+            moving = true
+          } else if (Math.abs(dy) > 0.01) {
+            v.pos.x = target.x
+            v.pos.y += Math.sign(dy) * Math.min(step, Math.abs(dy))
+            v.facing = dy > 0 ? 'front' : 'back'
+            v.flip = dy > 0
+            moving = true
           } else {
-            s.pos.x = target.x
-            s.pos.y = target.y
+            v.pos.x = target.x
+            v.pos.y = target.y
           }
-          const walking = dist > speed
-          s.root.position.set(s.pos.x, s.pos.y + (walking ? Math.abs(Math.sin(now / 90)) * -2 : 0))
-          s.root.zIndex = s.pos.y
-          drawBody(s, e, now, ui.selectedEmployeeId === e.id)
-          if (s.name.text !== e.name) s.name.text = e.name
+          const seated = !moving && Boolean(target.seat)
+          if (seated) {
+            v.facing = target.seat!.facing
+            v.flip = target.seat!.flip
+          } else if (!moving && e.targetEmployeeId) {
+            v.facing = 'back'
+            v.flip = true // face the colleague on the left
+          }
+          const working = e.activity === 'working' || e.activity === 'reviewing'
+          const pose: Pose = moving ? 'walk' : seated && v.facing === 'front' ? 'sit' : 'stand'
+
+          const p = toScreen(v.pos.x, v.pos.y)
+          v.body.position.set(p.x, p.y)
+          v.body.zIndex = depth(v.pos.x, v.pos.y) + (seated && v.facing === 'back' ? 2 : 0)
+
+          // Codex art if this provider (or 'default') has it, otherwise the chibi stand-in.
+          const set = art.characters.get(e.provider) ?? art.characters.get('default')
+          const anim: CharAnim = pose === 'sit' ? 'front_sit' : `${v.facing}_${moving ? 'walk' : 'idle'}`
+          const picked = framesFor(set, anim)
+          if (picked) {
+            const fps = moving ? 8 : pose === 'sit' && working ? 4 : 2
+            const frame = picked.frames[Math.floor((now / 1000) * fps) % picked.frames.length]
+            v.sprite.texture = frame as Texture
+            v.sprite.visible = true
+            v.chibi.visible = false
+            v.sprite.scale.x = (v.flip ? -1 : 1) * ART_SCALE
+            // Bob a little when only a still frame exists.
+            v.sprite.y = picked.exact || picked.frames.length > 1 ? 0 : moving ? -Math.abs(Math.sin(now / 90)) * 2 : 0
+          } else {
+            v.sprite.visible = false
+            v.chibi.visible = true
+            drawChibi(v.chibi, e.color, v.facing, pose, now, working)
+            v.chibi.scale.x = v.flip ? -1 : 1
+          }
+          if (ui.selectedEmployeeId === e.id && v.chibi.visible) v.chibi.ellipse(0, 0, 18, 7).stroke({ color: 0xffd34d, width: 2 })
+
+          // Name tag under the feet; status and speech bubble over the head.
+          const headY = -CHAR_HEIGHT - (pose === 'sit' ? 0 : 4)
+          v.label.position.set(p.x, p.y)
+          if (v.name.text !== e.name) v.name.text = e.name
+          v.name.style.fill = ui.selectedEmployeeId === e.id ? 0xffd34d : 0xffffff
+          const emoteTex = art.emotes.get(e.activity)
+          v.emote.visible = Boolean(emoteTex) && e.activity !== 'idle'
+          if (emoteTex) {
+            v.emote.texture = emoteTex
+            v.emote.position.set(16, headY - 6 + Math.sin(now / 300) * 2)
+          }
+          v.status.clear()
+          if (!v.emote.visible) v.status.circle(14, headY + 2, 4).fill(STATUS_COLOR[e.activity] ?? 0x9aa0a6)
           const text = e.bubble ? (e.bubble.length > 60 ? '…' + e.bubble.slice(-60) : e.bubble) : ''
-          if (s.bubble.text !== text) {
-            s.bubble.text = text
-            s.bubbleBg.clear()
+          v.bubble.position.set(0, headY - 8)
+          if (v.bubble.text !== text) {
+            v.bubble.text = text
+            v.bubbleBg.clear()
             if (text) {
-              const b = s.bubble.getLocalBounds()
-              s.bubbleBg
-                .roundRect(b.x - 6, s.bubble.y - s.bubble.height - 4, s.bubble.width + 12, s.bubble.height + 8, 8)
+              const w = v.bubble.width + 12
+              const h = v.bubble.height + 8
+              v.bubbleBg
+                .roundRect(-w / 2, headY - 8 - h + 4, w, h, 8)
                 .fill({ color: 0xffffff, alpha: 0.95 })
                 .stroke({ color: 0x1d1f27, width: 1, alpha: 0.3 })
+              v.bubbleBg.poly([-5, headY - 4, 5, headY - 4, 0, headY + 2]).fill({ color: 0xffffff, alpha: 0.95 })
             }
           }
         }
       })
-    })
+    })()
 
     return () => {
       destroyed = true
-      try {
-        app.destroy(true, { children: true })
-      } catch {
-        /* init not finished yet */
-      }
+      if (ready) app.destroy(true, { children: true })
     }
   }, [])
 
   return <div className="office" ref={hostRef} />
 }
 
-export function furnitureLabel(kind: FurnitureKind): string {
-  return FURNITURE.find((f) => f.kind === kind)?.label ?? kind
-}
-export { ICON as FURNITURE_ICON }

@@ -40,7 +40,7 @@ function occupied(x: number, y: number, ignoreId?: string): boolean {
 }
 
 function inBounds(x: number, y: number): boolean {
-  return Number.isInteger(x) && Number.isInteger(y) && x >= 0 && y >= 1 && x < OFFICE_W && y < OFFICE_H
+  return Number.isInteger(x) && Number.isInteger(y) && x >= 0 && y >= 0 && x < OFFICE_W && y < OFFICE_H
 }
 
 function registerIpc(): void {

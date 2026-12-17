@@ -61,12 +61,23 @@ src/main/              Electron 메인 (Node)
   secrets.ts           API 키 암호화 저장
 src/preload/           화면 ↔ 메인 IPC 브리지
 src/renderer/src/
-  game/Office.tsx      PixiJS 사무실 (타일맵, 가구, 직원 이동·애니메이션)
+  game/Office.tsx      PixiJS 아이소메트릭 사무실 (가구, 직원 이동·앉기·애니메이션)
+  game/iso.ts          아이소메트릭 좌표 변환
+  game/art.ts          아트 이미지 로딩 (없으면 placeholders.ts의 임시 도형)
   ui/                  고용·설정·프로젝트·보고함·채팅 화면
+src/renderer/public/art/  게임 그래픽 이미지 + manifest.json
+docs/ART_BRIEF.md      아트 의뢰서 (Codex용)
 src/shared/types.ts    공용 타입, 가구·AI·역할 목록
 ```
 
 새 AI를 붙이려면 `src/main/providers/`에 `Provider` 인터페이스(`run`, `test`)를 구현하고 `providers/index.ts`와 `shared/types.ts`의 `PROVIDERS`에 추가하면 됩니다.
+
+## 그래픽
+
+- 사무실은 아이소메트릭 시점입니다.
+- 그래픽 이미지는 Codex가 `docs/ART_BRIEF.md` 기준으로 만듭니다. 저장소 루트의 `AGENTS.md`에 Codex용 지시가 있습니다.
+- 이미지를 `src/renderer/public/art/`에 넣고 `npm run art:scan`을 실행하면 바로 반영됩니다.
+- 아직 없는 이미지는 임시 도형으로 그려집니다.
 
 ## 다음 단계 (2차)
 
